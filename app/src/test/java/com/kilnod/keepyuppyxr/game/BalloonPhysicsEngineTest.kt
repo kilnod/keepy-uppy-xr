@@ -12,66 +12,190 @@ import kotlin.random.Random
 
 class BalloonPhysicsEngineTest {
 
+    private fun spawnFullSizeBalloon(
+        engine: BalloonPhysicsEngine,
+        position: Vec3,
+        velocity: Vec3 = Vec3.ZERO
+    ): Balloon {
+        val (balloon, _) = engine.releaseNewBalloon(
+            waitingForFirstTouch = false,
+            customPosition = position
+        )
+        assertNotNull(balloon)
+        balloon!!.scale = 1f
+        balloon.lifecycle = BalloonLifecycle.FLOATING
+        balloon.velocity = velocity
+        return balloon
+    }
+
     @Test
     fun balloonFallsGentlyAtRealisticTerminalVelocity() {
         val engine = BalloonPhysicsEngine(Random(1))
         engine.updateHeadPose(Vec3(0f, 1.5f, 0f), Quat.IDENTITY)
-        engine.floorY = -10f // high ceiling room so it reaches terminal fall speed
+        engine.floorY = -10f
 
-        val (balloon, _) = engine.releaseNewBalloon(
-            waitingForFirstTouch = false,
-            customPosition = Vec3(0f, 2.0f, -1.2f)
-        )
-        assertNotNull(balloon)
-        balloon!!.velocity = Vec3.ZERO
+        val balloon = spawnFullSizeBalloon(engine, Vec3(0f, 2.0f, -1.2f))
 
-        repeat(240) { // 4 seconds at 60 Hz
+        repeat(240) {
             engine.step(1f / 60f, emptyList())
         }
 
         val vy = balloon.velocity.y
-        assertTrue("Balloon should be descending gently, got vy=$vy", vy < -0.5f && vy > -1.35f)
+        assertTrue("Balloon should descend gently near ~0.95 m/s, got vy=$vy", vy < -0.5f && vy > -1.35f)
     }
 
     @Test
-    fun directHandSwatBouncesBalloonUpwardAndIncrementsKeepUps() {
+    fun bottomSwatBouncesBalloonUpwardAndIncrementsKeepUps() {
         val engine = BalloonPhysicsEngine(Random(2))
         engine.updateHeadPose(Vec3(0f, 1.6f, 0f), Quat.IDENTITY)
-        val (balloon, _) = engine.releaseNewBalloon(
-            waitingForFirstTouch = false,
-            customPosition = Vec3(0f, 1.2f, -1.0f)
-        )
-        balloon!!.velocity = Vec3(0f, -0.7f, 0f)
+        val balloon = spawnFullSizeBalloon(engine, Vec3(0f, 1.2f, -1.0f), Vec3(0f, -0.7f, 0f))
 
         val hand = HandSnapshot(
             side = HandSide.RIGHT,
-            palmPosition = Vec3(0f, 1.02f, -1.0f),
+            palmPosition = Vec3(0f, 1.00f, -1.0f),
             palmNormal = Vec3.UP,
             velocity = Vec3(0.2f, 1.9f, -0.1f),
             speed = 1.91f,
-            colliderPoints = listOf(Vec3(0f, 1.02f, -1.0f)),
+            colliderPoints = listOf(Vec3(0f, 1.00f, -1.0f)),
             isTracked = true
         )
 
         val events = engine.step(1f / 60f, listOf(hand))
 
-        assertTrue("Balloon should bounce upward after swat", balloon.velocity.y > 1.8f)
+        assertTrue("Bottom swat should launch balloon upward, got vy=${balloon.velocity.y}", balloon.velocity.y > 1.8f)
         assertEquals(1, engine.stats.currentKeepUps)
         assertTrue(events.any { it is GameEvent.BalloonSwatted })
     }
 
     @Test
-    fun waftingHandUnderBalloonCreatesUpdraftWithoutTouching() {
-        val engine = BalloonPhysicsEngine(Random(3))
+    fun topDownwardSpikeDrivesBalloonDownwardRealistically() {
+        val engine = BalloonPhysicsEngine(Random(10))
         engine.updateHeadPose(Vec3(0f, 1.6f, 0f), Quat.IDENTITY)
-        val (balloon, _) = engine.releaseNewBalloon(
-            waitingForFirstTouch = false,
-            customPosition = Vec3(0f, 1.45f, -1.0f)
-        )
-        balloon!!.velocity = Vec3(0f, -0.55f, 0f)
+        engine.floorY = 0f
+        val balloon = spawnFullSizeBalloon(engine, Vec3(0f, 1.4f, -1.0f), Vec3(0f, 0.2f, 0f))
 
-        // Hand is 0.35m BELOW the balloon (well outside direct collision radius ~0.23m)
-        val waftingHand = HandSnapshot(
+        // Hand strikes straight down onto the top crown of the balloon
+        val topHand = HandSnapshot(
+            side = HandSide.RIGHT,
+            palmPosition = Vec3(0f, 1.60f, -1.0f),
+            palmNormal = Vec3.DOWN,
+            velocity = Vec3(0f, -2.2f, 0f),
+            speed = 2.2f,
+            colliderPoints = listOf(Vec3(0f, 1.60f, -1.0f)),
+            isTracked = true
+        )
+
+        val events = engine.step(1f / 60f, listOf(topHand))
+
+        assertTrue(
+            "Top downward hit must drive balloon downward, got vy=${balloon.velocity.y}",
+            balloon.velocity.y < -2.0f
+        )
+        assertTrue("Top hit should squash along vertical Y axis", abs(balloon.squashAxisLocal.y) > 0.85f)
+        assertTrue(events.any { it is GameEvent.BalloonSwatted })
+    }
+
+    @Test
+    fun sideHorizontalSlapPushesBalloonSidewaysAndCompressesAlongX() {
+        val engine = BalloonPhysicsEngine(Random(11))
+        engine.updateHeadPose(Vec3(0f, 1.6f, 0f), Quat.IDENTITY)
+        val balloon = spawnFullSizeBalloon(engine, Vec3(0f, 1.3f, -1.0f), Vec3.ZERO)
+
+        // Hand slaps from the left (-X) moving fast toward +X
+        val sideHand = HandSnapshot(
+            side = HandSide.LEFT,
+            palmPosition = Vec3(-0.19f, 1.3f, -1.0f),
+            palmNormal = Vec3.RIGHT,
+            velocity = Vec3(2.4f, 0f, 0f),
+            speed = 2.4f,
+            colliderPoints = listOf(Vec3(-0.19f, 1.3f, -1.0f)),
+            isTracked = true
+        )
+
+        val events = engine.step(1f / 60f, listOf(sideHand))
+
+        assertTrue(
+            "Side slap should send balloon strongly toward +X, got vx=${balloon.velocity.x}",
+            balloon.velocity.x > 2.2f
+        )
+        assertTrue(
+            "Side slap should not artificially pop upward, got vy=${balloon.velocity.y}",
+            abs(balloon.velocity.y) < 0.4f
+        )
+        assertTrue("Side slap should squash along X axis", abs(balloon.squashAxisLocal.x) > 0.85f)
+        assertTrue(events.any { it is GameEvent.BalloonSwatted })
+    }
+
+    @Test
+    fun risingBalloonBouncesDownOffStationaryHandAbove() {
+        val engine = BalloonPhysicsEngine(Random(12))
+        engine.updateHeadPose(Vec3(0f, 1.6f, 0f), Quat.IDENTITY)
+        val balloon = spawnFullSizeBalloon(engine, Vec3(0f, 1.35f, -1.0f), Vec3(0f, 1.6f, 0f))
+
+        // Stationary hand hovering directly over the rising balloon
+        val staticHand = HandSnapshot(
+            side = HandSide.RIGHT,
+            palmPosition = Vec3(0f, 1.56f, -1.0f),
+            palmNormal = Vec3.DOWN,
+            velocity = Vec3.ZERO,
+            speed = 0f,
+            colliderPoints = listOf(Vec3(0f, 1.56f, -1.0f)),
+            isTracked = true
+        )
+
+        engine.step(1f / 60f, listOf(staticHand))
+
+        assertTrue(
+            "Rising balloon hitting stationary hand from below should rebound downward, got vy=${balloon.velocity.y}",
+            balloon.velocity.y < -0.8f
+        )
+    }
+
+    @Test
+    fun glancingBrushCreates3DSpinAndBuoyancySelfRightsBalloon() {
+        val engine = BalloonPhysicsEngine(Random(13))
+        engine.updateHeadPose(Vec3(0f, 1.6f, 0f), Quat.IDENTITY)
+        engine.floorY = -5f
+        val balloon = spawnFullSizeBalloon(engine, Vec3(0f, 1.4f, -1.0f), Vec3.ZERO)
+
+        // Glancing brush across the top moving toward +X and slightly downward
+        val brushHand = HandSnapshot(
+            side = HandSide.RIGHT,
+            palmPosition = Vec3(0f, 1.60f, -1.0f),
+            palmNormal = Vec3.DOWN,
+            velocity = Vec3(2.5f, -0.5f, 0f),
+            speed = 2.55f,
+            colliderPoints = listOf(Vec3(0f, 1.60f, -1.0f)),
+            isTracked = true
+        )
+
+        engine.step(1f / 60f, listOf(brushHand))
+
+        assertTrue(
+            "Glancing top brush toward +X should create negative Z spin, got omega=${balloon.angularVelocity}",
+            balloon.angularVelocity.z < -0.5f
+        )
+
+        // Manually tilt balloon 60 degrees and verify knot-down buoyancy torque rights it upright
+        balloon.orientation = Quat.fromAxisAngle(Vec3(0f, 0f, 1f), 1.05f)
+        balloon.angularVelocity = Vec3.ZERO
+        val initialUpY = balloon.orientation.rotate(Vec3.UP).y
+
+        repeat(150) {
+            engine.step(1f / 60f, emptyList())
+        }
+        val finalUpY = balloon.orientation.rotate(Vec3.UP).y
+        assertTrue("Buoyancy-offset torque should self-right balloon upright ($initialUpY -> $finalUpY)", finalUpY > 0.92f)
+    }
+
+    @Test
+    fun waftingHandUnderAndBesideBalloonCreatesDirectionalAirflow() {
+        // 1. Classic upward waft underneath
+        val engineUp = BalloonPhysicsEngine(Random(3))
+        engineUp.updateHeadPose(Vec3(0f, 1.6f, 0f), Quat.IDENTITY)
+        val bUp = spawnFullSizeBalloon(engineUp, Vec3(0f, 1.45f, -1.0f), Vec3(0f, -0.55f, 0f))
+
+        val waftUpHand = HandSnapshot(
             side = HandSide.LEFT,
             palmPosition = Vec3(0.05f, 1.10f, -1.0f),
             palmNormal = Vec3.UP,
@@ -81,19 +205,52 @@ class BalloonPhysicsEngineTest {
             isTracked = true
         )
 
-        val initialVy = balloon.velocity.y
-        val allEvents = mutableListOf<GameEvent>()
-        repeat(20) {
-            allEvents += engine.step(1f / 60f, listOf(waftingHand))
-        }
+        val initialVy = bUp.velocity.y
+        val upEvents = mutableListOf<GameEvent>()
+        repeat(20) { upEvents += engineUp.step(1f / 60f, listOf(waftUpHand)) }
 
-        assertTrue(
-            "Updraft wafting should lift balloon upward (initialVy=$initialVy, now=${balloon.velocity.y})",
-            balloon.velocity.y > initialVy + 0.5f
+        assertTrue("Updraft waft should lift balloon upward", bUp.velocity.y > initialVy + 0.5f)
+        assertTrue(upEvents.any { it is GameEvent.BalloonWafted })
+        assertTrue(engineUp.waftEffects.isNotEmpty())
+        assertFalse(upEvents.any { it is GameEvent.BalloonSwatted })
+
+        // 2. Sideways air waft blowing balloon horizontally from the left without touching!
+        val engineSide = BalloonPhysicsEngine(Random(14))
+        engineSide.updateHeadPose(Vec3(0f, 1.6f, 0f), Quat.IDENTITY)
+        val bSide = spawnFullSizeBalloon(engineSide, Vec3(0.0f, 1.4f, -1.0f), Vec3.ZERO)
+
+        val waftSideHand = HandSnapshot(
+            side = HandSide.LEFT,
+            palmPosition = Vec3(-0.42f, 1.4f, -1.0f),
+            palmNormal = Vec3.RIGHT,
+            velocity = Vec3(1.6f, 0f, 0f),
+            speed = 1.6f,
+            colliderPoints = listOf(Vec3(-0.42f, 1.4f, -1.0f)),
+            isTracked = true
         )
-        assertTrue("Should emit BalloonWafted event", allEvents.any { it is GameEvent.BalloonWafted })
-        assertTrue("Should spawn visible rising waft ring", engine.waftEffects.isNotEmpty())
-        assertFalse("Should not trigger direct swat when hand is 0.35m below", allEvents.any { it is GameEvent.BalloonSwatted })
+
+        val sideEvents = mutableListOf<GameEvent>()
+        repeat(15) { sideEvents += engineSide.step(1f / 60f, listOf(waftSideHand)) }
+
+        assertTrue("Sideways waft should blow balloon toward +X, got vx=${bSide.velocity.x}", bSide.velocity.x > 0.35f)
+        assertTrue(sideEvents.any { it is GameEvent.BalloonWafted })
+        assertTrue("Sideways waft ring should orient toward +X", engineSide.waftEffects.first().direction.x > 0.7f)
+    }
+
+    @Test
+    fun pointerTapAtTopCrownPushesBalloonDownward() {
+        val engine = BalloonPhysicsEngine(Random(15))
+        engine.updateHeadPose(Vec3(0f, 1.6f, 0f), Quat.IDENTITY)
+        val balloon = spawnFullSizeBalloon(engine, Vec3(0f, 1.4f, -1.0f), Vec3.ZERO)
+
+        val events = engine.tapBalloon(
+            balloonId = balloon.id,
+            hitPosition = Vec3(0f, 1.58f, -1.0f),
+            rayDirection = Vec3(0f, -1f, 0f)
+        )
+
+        assertTrue("Tapping top crown should push balloon downward, got vy=${balloon.velocity.y}", balloon.velocity.y < -1.5f)
+        assertTrue(events.any { it is GameEvent.BalloonSwatted })
     }
 
     @Test
@@ -103,8 +260,7 @@ class BalloonPhysicsEngineTest {
             updateHeadPose(Vec3(0f, 1.5f, 0f), Quat.IDENTITY)
             floorY = 0f
         }
-        val (b1, _) = popEngine.releaseNewBalloon(false, Vec3(0f, 0.17f, -1.0f))
-        b1!!.velocity = Vec3(0f, -1.0f, 0f)
+        spawnFullSizeBalloon(popEngine, Vec3(0f, 0.19f, -1.0f), Vec3(0f, -1.0f, 0f))
         val popEvents = popEngine.step(1f / 30f, emptyList())
 
         assertTrue(popEvents.any { it is GameEvent.BalloonPopped })
@@ -116,14 +272,12 @@ class BalloonPhysicsEngineTest {
             updateHeadPose(Vec3(0f, 1.5f, 0f), Quat.IDENTITY)
             floorY = 0f
         }
-        val (b2, _) = deflateEngine.releaseNewBalloon(false, Vec3(0f, 0.17f, -1.0f))
-        b2!!.velocity = Vec3(0f, -1.0f, 0f)
+        val b2 = spawnFullSizeBalloon(deflateEngine, Vec3(0f, 0.19f, -1.0f), Vec3(0f, -1.0f, 0f))
         val defEvents = deflateEngine.step(1f / 30f, emptyList())
 
         assertTrue(defEvents.any { it is GameEvent.BalloonDeflating })
         assertEquals(BalloonLifecycle.DEFLATING, b2.lifecycle)
 
-        // Advance past deflation duration -> balloon shrinks away and disappears
         repeat(90) {
             deflateEngine.step(1f / 60f, emptyList())
         }
@@ -133,12 +287,10 @@ class BalloonPhysicsEngineTest {
     @Test
     fun offscreenCueActivatesWhenBalloonLeaves70DegreeFov() {
         val engine = BalloonPhysicsEngine(Random(6))
-        engine.updateHeadPose(Vec3(0f, 1.5f, 0f), Quat.IDENTITY) // looking along -Z
+        engine.updateHeadPose(Vec3(0f, 1.5f, 0f), Quat.IDENTITY)
         engine.floorY = 0f
 
-        // Place balloon far to the right (+X) and low near the floor -> outside 70° FOV & urgent!
-        val (balloon, _) = engine.releaseNewBalloon(false, Vec3(1.6f, 0.45f, -0.5f))
-        assertNotNull(balloon)
+        val balloon = spawnFullSizeBalloon(engine, Vec3(1.6f, 0.45f, -0.5f))
 
         val events = mutableListOf<GameEvent>()
         repeat(45) {
@@ -151,8 +303,7 @@ class BalloonPhysicsEngineTest {
         assertTrue("Cue should be positioned to the right (+X)", cue.worldPosition.x > 0.05f)
         assertTrue("Should emit positional offscreen audio ping", events.any { it is GameEvent.BalloonOffscreenPing })
 
-        // Move balloon directly into center of view -> cue clears
-        balloon!!.position = Vec3(0f, 1.5f, -1.3f)
+        balloon.position = Vec3(0f, 1.5f, -1.3f)
         balloon.velocity = Vec3.ZERO
         engine.step(1f / 60f, emptyList())
         assertNull("On-screen balloon should not show off-screen cue", engine.activeFovCue)

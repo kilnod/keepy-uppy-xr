@@ -446,18 +446,23 @@ class XrGameController(
             HandJointType.PALM,
             HandJointType.WRIST,
             HandJointType.THUMB_TIP,
+            HandJointType.INDEX_PROXIMAL,
             HandJointType.INDEX_TIP,
+            HandJointType.MIDDLE_PROXIMAL,
             HandJointType.MIDDLE_TIP,
-            HandJointType.RING_TIP
+            HandJointType.RING_TIP,
+            HandJointType.LITTLE_TIP
         )
-        val points = colliderTypes.mapNotNull { joint ->
+        val jointPoints = colliderTypes.mapNotNull { joint ->
             state.handJoints[joint]?.let { rawPose ->
                 xrSession.scene.perceptionSpace.transformPoseTo(
                     rawPose,
                     xrSession.scene.activitySpace
                 ).translation.toVec3()
             }
-        }.ifEmpty { listOf(palmPos) }
+        }
+        // Include a dorsal (back-of-hand) point so backhand swats & top-of-hand bounces feel exact
+        val points = (jointPoints + (palmPos - palmNormal * 0.032f)).ifEmpty { listOf(palmPos) }
 
         // Secondary-hand pinch gesture -> hands-free "+ Release New Balloon"!
         if (kinematics.side != primaryHandSide) {
@@ -532,25 +537,27 @@ class XrGameController(
 
         for (balloon in engine.balloons) {
             val node = ensureBalloonVisual(balloon) ?: continue
-            val rot = Quat.fromEulerYXZ(balloon.yaw, balloon.tiltX, balloon.tiltZ)
+            val rot = balloon.orientation
             node.balloonEntity.setPose(
                 Pose(balloon.position.toVector3(), rot.toQuaternion())
             )
 
-            // Volume-preserving non-uniform squash-and-stretch!
+            // Volume-preserving 3D directional squash-and-stretch along the exact impact axis!
             val squash = balloon.squashAmount.coerceIn(-0.30f, 0.25f)
-            val sy = balloon.scale * (1f + squash)
-            val sxz = balloon.scale * (1f - squash * 0.5f)
-            node.balloonEntity.setScale(Vector3(sxz, sy, sxz))
+            val axis = balloon.squashAxisLocal
+            val sx = balloon.scale * (1f + squash * (1.5f * axis.x * axis.x - 0.5f))
+            val sy = balloon.scale * (1f + squash * (1.5f * axis.y * axis.y - 0.5f))
+            val sz = balloon.scale * (1f + squash * (1.5f * axis.z * axis.z - 0.5f))
+            node.balloonEntity.setScale(Vector3(sx, sy, sz))
 
-            // Trailing ribbon string hangs below the knot at y = -0.224 * sy
+            // Trailing ribbon string hangs below the rotated knot at y = -0.222 * sy
             node.stringEntity?.let { strEnt ->
                 val isDeflating = balloon.lifecycle == BalloonLifecycle.DEFLATING
                 strEnt.setEnabled(!isDeflating && balloon.scale > 0.35f)
                 if (!isDeflating) {
                     val knotOffset = rot.rotate(Vec3(0f, -0.222f * sy, 0f))
                     val strPos = balloon.position + knotOffset
-                    val strRot = Quat.fromEulerYXZ(balloon.yaw, balloon.stringTiltX, balloon.stringTiltZ)
+                    val strRot = Quat.fromEulerYXZ(0f, balloon.stringTiltX, balloon.stringTiltZ)
                     strEnt.setPose(Pose(strPos.toVector3(), strRot.toQuaternion()))
                     strEnt.setScale(balloon.scale)
                 }
@@ -607,7 +614,7 @@ class XrGameController(
             entity.setAlpha((1f - lifeFrac * lifeFrac).coerceIn(0.05f, 1f))
         }
 
-        // 3. Rising updraft waft air-puff rings
+        // 3. Directional 3D waft air-puff rings
         val liveWaftIds = engine.waftEffects.map { it.id }.toSet()
         waftVisuals.keys.filter { it !in liveWaftIds }.forEach { id ->
             waftVisuals.remove(id)?.let { e ->
@@ -625,7 +632,8 @@ class XrGameController(
                         parent = xrSession.scene.activitySpace
                     }
                 }
-                entity.setPose(Pose(waft.position.toVector3(), Quaternion.Identity))
+                val ringRot = Quat.fromToRotation(Vec3.UP, waft.direction)
+                entity.setPose(Pose(waft.position.toVector3(), ringRot.toQuaternion()))
                 entity.setScale(waft.scale)
                 val lifeFrac = (waft.ageSeconds / waft.maxLifetime).coerceIn(0f, 1f)
                 entity.setAlpha((1f - lifeFrac).coerceIn(0.02f, 0.78f))
@@ -687,10 +695,16 @@ class XrGameController(
             Pose(balloon.position.toVector3(), Quaternion.Identity)
         ).apply {
             parent = xrSession.scene.activitySpace
-            // Allow gaze+pinch and XREAL AURA puck trackpad clicks directly on any balloon!
+            // Allow gaze+pinch and XREAL AURA puck trackpad clicks from any 3D angle!
             val interactable = InteractableComponent.create(xrSession) { inputEvent ->
                 if (inputEvent.action == InputEvent.Action.DOWN) {
-                    val tapEvents = engine.tapBalloon(balloon.id)
+                    val hitPos = inputEvent.hitInfoList.firstOrNull()?.hitPosition?.toVec3()
+                    val rayDir = inputEvent.direction.toVec3()
+                    val tapEvents = engine.tapBalloon(
+                        balloonId = balloon.id,
+                        hitPosition = hitPos,
+                        rayDirection = rayDir
+                    )
                     handleEvents(tapEvents)
                 }
             }

@@ -260,7 +260,7 @@ fun KeepyUppyHudScreen(
                     }
                 } else {
                     Text(
-                        text = "Swat balloons with your hands, waft your palm underneath to blow them upward, or tap/pinch to bap. Pinch your off-hand to pop in another balloon!",
+                        text = "Hit, spike, or dribble balloons from any 3D angle (top, sides, or bottom), waft air from any direction to steer or lift them, or pinch your off-hand to release more!",
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
                         color = Color(0xFFA6C9E2)

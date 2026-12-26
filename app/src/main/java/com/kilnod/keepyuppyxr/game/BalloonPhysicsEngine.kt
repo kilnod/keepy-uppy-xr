@@ -14,16 +14,18 @@ import kotlin.random.Random
 /**
  * Pure-Kotlin 3D balloon physics & Keepy Uppy simulation engine tuned for XREAL AURA.
  *
- * Physics highlights:
- * - Soft effective gravity + quadratic aerodynamic drag -> realistic ~0.95 m/s floaty fall.
- * - Gentle vortex-shedding horizontal flutter & ambient room drafts.
- * - Self-righting pendulum tilt + elastic squash-and-stretch + trailing string sway.
- * - Direct bare-hand swatting across all hand joint colliders + gaze/puck tap impulses.
- * - Hand wafting / updraft fanning: moving or scooping your palm underneath a balloon
- *   lifts it smoothly on a cushion of air with visible air-puff rings and airy audio.
- * - Real-world room floor, ceiling, table, and wall interaction with soft room bounds.
- * - Joyful drop consequences: explosive confetti POP or chaotic corkscrew DEFLATE!
- * - Off-screen 70-degree FOV directional cue arrow + positional audio locator pings.
+ * Realistic 3D aerodynamics & collision model:
+ * - Buoyancy-countered effective gravity + quadratic/linear air drag -> ~0.95 m/s floaty descent.
+ * - Full 3D ellipsoid collision from ANY angle (bottom, side, diagonal, or top spike) using
+ *   true elastic normal restitution, tangential latex friction, and positional separation.
+ * - Real 3D angular velocity (`orientation` + `angularVelocity`): glancing swats induce spin,
+ *   spin curves flight via the Magnus effect, and the knot-heavy bottom exerts a realistic
+ *   buoyancy-offset self-righting pendulum torque.
+ * - Directional 3D squash-and-stretch compressed along the exact contact normal.
+ * - All-angle 3D air wafting: pushing air with an open palm from any direction (upward,
+ *   sideways, downward) or fanning beneath the balloon smoothly buoys/steers it on an air gust.
+ * - Real-world room floor, ceiling, table, and wall bounces with spin & restitution.
+ * - Joyful drop effects (confetti POP burst or chaotic corkscrew DEFLATE) + 70° FOV cues.
  */
 class BalloonPhysicsEngine(
     private val random: Random = Random.Default
@@ -31,30 +33,45 @@ class BalloonPhysicsEngine(
     companion object {
         const val MAX_ACTIVE_BALLOONS = 6
         const val DEFAULT_BALLOON_RADIUS = 0.165f
+        const val DEFAULT_BALLOON_VERTICAL_RADIUS = 0.185f
 
-        // Realistic party-balloon aerodynamics
+        // Realistic party-balloon aerodynamics (air-filled latex with added-mass air drag)
         const val EFFECTIVE_GRAVITY = 1.08f         // m/s^2 (gentle buoyancy-countered fall)
-        const val QUADRATIC_DRAG = 1.15f            // strong quadratic air drag -> ~0.97 m/s terminal velocity
+        const val QUADRATIC_DRAG = 1.15f            // strong quadratic drag -> ~0.97 m/s terminal fall
         const val LINEAR_DRAG = 0.42f               // viscous air damping
-        const val MAX_SPEED = 4.8f                  // terminal cap on hard swats
+        const val MAGNUS_COEFF = 0.055f             // subtle real curve from spin (omega x v)
+        const val MAX_SPEED = 5.4f                  // cap on hard spikes/slaps
 
-        // Room & safety bounds (gentle soft tether so balloons stay playable in 70-deg FOV)
-        const val DEFAULT_FLOOR_OFFSET = 1.48f      // fallback floor distance below initial head height
-        const val SOFT_ROOM_RADIUS = 2.45f          // gentle inward drift beyond this radius from play center
-        const val SOFT_CEILING_HEIGHT = 2.65f       // default max ceiling above floor if no ceiling plane
+        // Rigid/soft-body latex contact & spin dynamics
+        const val HAND_RESTITUTION = 0.74f          // lively elastic latex membrane bounce
+        const val HAND_SURFACE_FRICTION = 0.34f     // tangential grip transferring slide + spin
+        const val SPIN_COUPLING = 28.0f             // angular impulse from tangential brush
+        const val MAX_ANGULAR_SPEED = 14.0f         // rad/s cap
+        const val BUOYANCY_RIGHTING_TORQUE = 6.2f   // knot-down restoring pendulum torque
+        const val ANGULAR_DRAG = 2.6f               // air damping on balloon tumble/spin
+        const val SURFACE_RESTITUTION = 0.68f       // elastic bounce off tables, walls, ceiling
+        const val SURFACE_FRICTION = 0.22f
 
-        // Hand collision & wafting parameters
-        const val HAND_COLLIDER_RADIUS = 0.068f
-        const val WAFT_MIN_VERTICAL_GAP = 0.07f
-        const val WAFT_MAX_VERTICAL_GAP = 0.82f
-        const val WAFT_HORIZONTAL_RADIUS = 0.50f
+        // Room & safety bounds (soft tether keeps balloons playable in Aura's 70° FOV)
+        const val DEFAULT_FLOOR_OFFSET = 1.48f
+        const val SOFT_ROOM_RADIUS = 2.45f
+        const val SOFT_CEILING_HEIGHT = 2.65f
+
+        // Hand collision & all-angle 3D wafting parameters
+        const val HAND_COLLIDER_RADIUS = 0.062f
+        const val WAFT_MIN_DIST = 0.14f
+        const val WAFT_MAX_DIST = 0.86f
+        const val WAFT_CONE_MIN_DOT = 0.40f
         const val WAFT_MIN_HAND_SPEED = 0.34f
+        const val UNDER_WAFT_MIN_GAP = 0.07f
+        const val UNDER_WAFT_MAX_GAP = 0.80f
+        const val UNDER_WAFT_HORIZ_RADIUS = 0.48f
 
         // XREAL AURA 70° diagonal FOV comfort window (~56° H x ~36° V)
-        const val VISIBLE_HALF_YAW_RAD = 0.45f      // ~25.8 deg
-        const val VISIBLE_HALF_PITCH_RAD = 0.28f    // ~16.0 deg
+        const val VISIBLE_HALF_YAW_RAD = 0.45f
+        const val VISIBLE_HALF_PITCH_RAD = 0.28f
         const val CUE_DISTANCE_METERS = 0.88f
-        const val CUE_EDGE_YAW_RAD = 0.36f          // sits cleanly inside the 70° optical display
+        const val CUE_EDGE_YAW_RAD = 0.36f
         const val CUE_EDGE_PITCH_RAD = 0.22f
         const val URGENT_HEIGHT_ABOVE_FLOOR = 0.62f
     }
@@ -122,10 +139,6 @@ class BalloonPhysicsEngine(
         ceilingY = detectedCeiling?.center?.y ?: (floorY + SOFT_CEILING_HEIGHT)
     }
 
-    /**
-     * Releases a brand new glossy balloon gracefully in front of the player's gaze.
-     * Returns null if already at [MAX_ACTIVE_BALLOONS].
-     */
     fun releaseNewBalloon(
         waitingForFirstTouch: Boolean = false,
         customPosition: Vec3? = null
@@ -159,6 +172,7 @@ class BalloonPhysicsEngine(
                 (random.nextFloat() - 0.5f) * 0.25f
             ),
             radius = DEFAULT_BALLOON_RADIUS,
+            verticalRadius = DEFAULT_BALLOON_VERTICAL_RADIUS,
             lifecycle = BalloonLifecycle.INFLATING,
             scale = 0.18f,
             phaseSeed = random.nextFloat() * 100f,
@@ -170,37 +184,59 @@ class BalloonPhysicsEngine(
     }
 
     /**
-     * Direct interactive tap/pinch/puck impulse on a specific balloon (accessible fallback
-     * alongside bare-hand swatting).
+     * Directional 3D tap/pinch/puck impulse on a specific balloon.
+     * When [hitPosition] is provided (from SceneCore InputEvent.HitInfo), the impulse pushes
+     * realistically away from the struck surface point (top, side, or bottom) and adds spin!
      */
-    fun tapBalloon(balloonId: Int, boostUp: Float = 2.35f): List<GameEvent> {
+    fun tapBalloon(
+        balloonId: Int,
+        boostSpeed: Float = 2.35f,
+        hitPosition: Vec3? = null,
+        rayDirection: Vec3? = null
+    ): List<GameEvent> {
         val balloon = balloons.firstOrNull {
             it.id == balloonId && it.lifecycle != BalloonLifecycle.DEFLATING
         } ?: return emptyList()
 
         balloon.waitingForFirstTouch = false
-        val awayFromHead = (balloon.position - headPosition).let {
-            Vec3(it.x, 0f, it.z).normalized()
+
+        val pushDir = when {
+            hitPosition != null -> {
+                val fromHit = (balloon.position - hitPosition).normalized()
+                if (fromHit.lengthSq() > 1e-4f) {
+                    val ray = rayDirection?.normalized() ?: Vec3.ZERO
+                    (fromHit * 0.78f + ray * 0.22f).normalized()
+                } else {
+                    Vec3.UP
+                }
+            }
+            rayDirection != null && rayDirection.lengthSq() > 1e-4f -> {
+                (rayDirection.normalized() * 0.55f + Vec3.UP * 0.65f).normalized()
+            }
+            else -> Vec3.UP
         }
-        // Slight playful horizontal nudge toward center of room so taps stay reachable
-        val towardCenter = Vec3(playCenterXZ.x - balloon.position.x, 0f, playCenterXZ.z - balloon.position.z)
-        val horiz = (awayFromHead * 0.25f + towardCenter * 0.30f).clampedMagnitude(0.95f)
-        balloon.velocity = Vec3(
-            balloon.velocity.x * 0.35f + horiz.x,
-            max(balloon.velocity.y * 0.25f, 0f) + boostUp,
-            balloon.velocity.z * 0.35f + horiz.z
-        ).clampedMagnitude(MAX_SPEED)
-        balloon.squashVelocity = -5.2f
-        balloon.yawSpeed += (random.nextFloat() - 0.5f) * 3.5f
-        balloon.hitCooldown = 0.14f
+
+        val impulse = pushDir * boostSpeed
+        balloon.velocity = (balloon.velocity * 0.35f + impulse).clampedMagnitude(MAX_SPEED)
+
+        val localNormal = balloon.orientation.conjugate().rotate(pushDir).normalized()
+        balloon.squashAxisLocal = if (localNormal.lengthSq() > 1e-4f) localNormal else Vec3.UP
+        balloon.squashVelocity = -5.4f
+
+        if (hitPosition != null) {
+            val lever = hitPosition - balloon.position
+            balloon.angularVelocity = (balloon.angularVelocity + lever.cross(impulse) * 10f)
+                .clampedMagnitude(MAX_ANGULAR_SPEED)
+        }
+        balloon.hitCooldown = 0.12f
 
         incrementKeepUp()
         return listOf(
             GameEvent.BalloonSwatted(
                 balloonId = balloon.id,
                 position = balloon.position,
-                hardHit = false,
-                pitchScale = 0.96f + random.nextFloat() * 0.14f
+                hardHit = boostSpeed > 3.0f,
+                pitchScale = 0.95f + random.nextFloat() * 0.14f
             )
         )
     }
@@ -227,7 +263,6 @@ class BalloonPhysicsEngine(
         simTime += dt
         val events = mutableListOf<GameEvent>()
 
-        // Update balloons
         val toRemove = mutableListOf<Balloon>()
         for (balloon in balloons) {
             balloon.ageSeconds += dt
@@ -255,16 +290,10 @@ class BalloonPhysicsEngine(
         }
         balloons.removeAll(toRemove)
 
-        // Update balloon-to-balloon soft elastic bounces when multiple balloons are in play!
         resolveBalloonCollisions(events)
-
-        // Update confetti shards
         stepConfettiShards(dt)
-
-        // Update waft visual rings
         stepWaftEffects(dt)
 
-        // Streak timer advances whenever at least one live floating balloon is active (not waiting)
         val liveActive = balloons.any {
             it.lifecycle != BalloonLifecycle.DEFLATING && !it.waitingForFirstTouch
         }
@@ -276,9 +305,7 @@ class BalloonPhysicsEngine(
             )
         }
 
-        // Update off-screen 70-degree FOV directional cue + spatial locator pings
         updateOffscreenFovCue(dt, events)
-
         refreshStats()
         return events
     }
@@ -291,21 +318,21 @@ class BalloonPhysicsEngine(
         toRemove: MutableList<Balloon>
     ) {
         if (balloon.waitingForFirstTouch) {
-            // Gentle inviting bob right in front of the player until first swat/waft/tap
             val bobVelY = cos(simTime * 2.1f + balloon.phaseSeed) * 0.08f
             balloon.position = balloon.position + Vec3(0f, bobVelY * dt, 0f)
-            balloon.yaw += dt * 0.28f
-            balloon.tiltX = sin(simTime * 1.4f + balloon.phaseSeed) * 0.05f
-            balloon.tiltZ = cos(simTime * 1.1f + balloon.phaseSeed) * 0.05f
-            balloon.stringTiltX = balloon.tiltX * 1.4f
-            balloon.stringTiltZ = balloon.tiltZ * 1.4f
+            val idleYaw = simTime * 0.28f + balloon.phaseSeed
+            val idleTiltX = sin(simTime * 1.4f + balloon.phaseSeed) * 0.05f
+            val idleTiltZ = cos(simTime * 1.1f + balloon.phaseSeed) * 0.05f
+            balloon.orientation = Quat.fromEulerYXZ(idleYaw, idleTiltX, idleTiltZ)
+            balloon.stringTiltX = idleTiltX * 1.4f
+            balloon.stringTiltZ = idleTiltZ * 1.4f
             checkHandInteractions(balloon, dt, hands, events)
             return
         }
 
         balloon.airborneSeconds += dt
 
-        // 1. Aerodynamic forces: gentle effective gravity + quadratic air drag + ambient flutter
+        // 1. Real 3D Aerodynamic Forces: effective gravity + quadratic/linear air drag + Magnus + flutter
         val speed = balloon.velocity.length()
         val dragAccel = if (speed > 1e-4f) {
             balloon.velocity * (-(QUADRATIC_DRAG * speed + LINEAR_DRAG))
@@ -313,14 +340,17 @@ class BalloonPhysicsEngine(
             Vec3.ZERO
         }
 
-        // Vortex-shedding lateral flutter proportional to vertical fall + soft room air currents
-        val fallFactor = max(0f, -balloon.velocity.y)
-        val flutterX = sin(simTime * 2.6f + balloon.phaseSeed) * (0.14f + 0.35f * fallFactor) +
-            cos(simTime * 1.13f + balloon.phaseSeed * 1.7f) * 0.09f
-        val flutterZ = cos(simTime * 2.3f + balloon.phaseSeed * 0.8f) * (0.14f + 0.35f * fallFactor) +
-            sin(simTime * 0.97f + balloon.phaseSeed * 2.1f) * 0.09f
+        // Magnus lift/curve from 3D spin (omega x v)
+        val magnusAccel = balloon.angularVelocity.cross(balloon.velocity) * MAGNUS_COEFF
 
-        // Gentle inward tether if balloon wanders past soft room radius
+        // Subtle vortex-shedding flutter when descending through air
+        val fallFactor = max(0f, -balloon.velocity.y)
+        val flutterX = sin(simTime * 2.6f + balloon.phaseSeed) * (0.12f + 0.30f * fallFactor) +
+            cos(simTime * 1.13f + balloon.phaseSeed * 1.7f) * 0.07f
+        val flutterZ = cos(simTime * 2.3f + balloon.phaseSeed * 0.8f) * (0.12f + 0.30f * fallFactor) +
+            sin(simTime * 0.97f + balloon.phaseSeed * 2.1f) * 0.07f
+
+        // Gentle soft room tether so a stray spike never leaves the room
         val offsetXZ = Vec3(balloon.position.x - playCenterXZ.x, 0f, balloon.position.z - playCenterXZ.z)
         val distXZ = offsetXZ.length()
         val tetherAccel = if (distXZ > SOFT_ROOM_RADIUS) {
@@ -331,25 +361,24 @@ class BalloonPhysicsEngine(
         }
 
         val totalAccel = Vec3(
-            dragAccel.x + flutterX + tetherAccel.x,
-            -EFFECTIVE_GRAVITY + dragAccel.y,
-            dragAccel.z + flutterZ + tetherAccel.z
+            dragAccel.x + magnusAccel.x + flutterX + tetherAccel.x,
+            -EFFECTIVE_GRAVITY + dragAccel.y + magnusAccel.y,
+            dragAccel.z + magnusAccel.z + flutterZ + tetherAccel.z
         )
 
         balloon.velocity = (balloon.velocity + totalAccel * dt).clampedMagnitude(MAX_SPEED)
         balloon.position = balloon.position + balloon.velocity * dt
 
-        // 2. Hand interactions (direct swatting + upward palm wafting!)
+        // 2. All-angle 3D hand collisions & directional air wafting
         checkHandInteractions(balloon, dt, hands, events)
 
-        // 3. Ceiling bounce
-        val maxY = ceilingY - balloon.radius
+        // 3. Ceiling elastic bounce (preserves tangential motion + spin)
+        val effectiveVertR = currentVerticalExtent(balloon)
+        val maxY = ceilingY - effectiveVertR
         if (balloon.position.y > maxY) {
             balloon.position = balloon.position.copy(y = maxY)
             if (balloon.velocity.y > 0.05f) {
-                balloon.velocity = balloon.velocity.copy(y = -balloon.velocity.y * 0.42f)
-                balloon.squashVelocity = -2.4f
-                events.add(GameEvent.BalloonBouncedSurface(balloon.id, balloon.position))
+                applySurfaceBounce(balloon, Vec3.DOWN, events)
             }
         }
 
@@ -357,34 +386,53 @@ class BalloonPhysicsEngine(
         resolveRoomPlaneCollisions(balloon, events)
 
         // 5. Floor drop check!
-        val minY = floorY + balloon.radius
+        val minY = floorY + effectiveVertR
         if (balloon.position.y <= minY) {
             balloon.position = balloon.position.copy(y = minY)
             triggerFloorDrop(balloon, events, toRemove)
             return
         }
 
-        // 6. Visual secondary motion: self-righting pendulum tilt, squash-stretch spring, string lag
-        val targetTiltZ = (-balloon.velocity.x * 0.22f).coerceIn(-0.42f, 0.42f)
-        val targetTiltX = (balloon.velocity.z * 0.22f).coerceIn(-0.42f, 0.42f)
-        val tiltBlend = 1f - exp(-6.5f * dt)
-        balloon.tiltX += (targetTiltX - balloon.tiltX) * tiltBlend
-        balloon.tiltZ += (targetTiltZ - balloon.tiltZ) * tiltBlend
+        // 6. Real 3D Rotational Dynamics: knot-down buoyancy restoring torque + aerodynamic tilt + spin drag
+        stepBalloonOrientation(balloon, dt)
 
-        // Damped harmonic spring for squash-and-stretch
-        val springForce = -78f * balloon.squashAmount - 10.5f * balloon.squashVelocity
+        // 7. Damped harmonic elastic membrane squash-and-stretch
+        val springForce = -82f * balloon.squashAmount - 10.5f * balloon.squashVelocity
         balloon.squashVelocity += springForce * dt
         balloon.squashAmount = (balloon.squashAmount + balloon.squashVelocity * dt).coerceIn(-0.32f, 0.28f)
 
-        balloon.yaw += balloon.yawSpeed * dt
-        balloon.yawSpeed *= exp(-1.8f * dt)
-
-        // String lags behind balloon horizontal motion like a soft ribbon
+        // 8. Trailing string pendulum lag
         val targetStringZ = (-balloon.velocity.x * 0.45f).coerceIn(-0.78f, 0.78f)
         val targetStringX = (balloon.velocity.z * 0.45f).coerceIn(-0.78f, 0.78f)
-        val stringBlend = 1f - exp(-4.0f * dt)
+        val stringBlend = 1f - exp(-4.2f * dt)
         balloon.stringTiltX += (targetStringX - balloon.stringTiltX) * stringBlend
         balloon.stringTiltZ += (targetStringZ - balloon.stringTiltZ) * stringBlend
+    }
+
+    private fun currentVerticalExtent(balloon: Balloon): Float {
+        val upWorld = balloon.orientation.rotate(Vec3.UP)
+        val upY = abs(upWorld.y)
+        val rx = balloon.radius * balloon.scale
+        val ry = balloon.verticalRadius * balloon.scale
+        return sqrt((ry * upY) * (ry * upY) + (rx * rx) * (1f - upY * upY))
+    }
+
+    private fun stepBalloonOrientation(balloon: Balloon, dt: Float) {
+        val balloonUp = balloon.orientation.rotate(Vec3.UP)
+        // Knot-heavy bottom pulls balloonUp back toward world +Y (buoyancy center > mass center)
+        val restoringTorque = balloonUp.cross(Vec3.UP) * BUOYANCY_RIGHTING_TORQUE
+        // Subtle aerodynamic weather-vane tilt leaning slightly into horizontal motion
+        val aeroTiltTorque = Vec3(balloon.velocity.z, 0f, -balloon.velocity.x) * 0.42f
+
+        val angularAccel = restoringTorque + aeroTiltTorque - balloon.angularVelocity * ANGULAR_DRAG
+        balloon.angularVelocity = (balloon.angularVelocity + angularAccel * dt)
+            .clampedMagnitude(MAX_ANGULAR_SPEED)
+
+        val omegaMag = balloon.angularVelocity.length()
+        if (omegaMag > 1e-4f) {
+            val dq = Quat.fromAxisAngle(balloon.angularVelocity / omegaMag, omegaMag * dt)
+            balloon.orientation = (dq * balloon.orientation).normalized()
+        }
     }
 
     private fun checkHandInteractions(
@@ -393,118 +441,172 @@ class BalloonPhysicsEngine(
         hands: List<HandSnapshot>,
         events: MutableList<GameEvent>
     ) {
-        val hitDist = balloon.radius + HAND_COLLIDER_RADIUS
-        val hitDistSq = hitDist * hitDist
+        val rx = balloon.radius * balloon.scale + HAND_COLLIDER_RADIUS
+        val ry = balloon.verticalRadius * balloon.scale + HAND_COLLIDER_RADIUS
+        val invOrient = balloon.orientation.conjugate()
 
         for (hand in hands) {
             if (!hand.isTracked) continue
 
-            // --- A. Direct Hand Swat / Bap ---
-            if (balloon.hitCooldown <= 0f) {
-                var closestPoint: Vec3? = null
-                var closestSq = hitDistSq
-                for (pt in hand.colliderPoints) {
-                    val dSq = (balloon.position - pt).lengthSq()
-                    if (dSq < closestSq) {
-                        closestSq = dSq
-                        closestPoint = pt
-                    }
-                }
+            // --- A. True All-Angle 3D Ellipsoid Hand Collision (bottom, side, diagonal, or top!) ---
+            var bestNormDistSq = 1.0f
+            var bestLocalPoint: Vec3? = null
+            var bestWorldPoint: Vec3? = null
 
-                if (closestPoint != null) {
-                    balloon.waitingForFirstTouch = false
-                    val normal = (balloon.position - closestPoint).let {
-                        if (it.lengthSq() > 1e-5f) it.normalized() else Vec3.UP
-                    }
-
-                    // Push balloon out of overlap cleanly
-                    val dist = sqrt(closestSq)
-                    val overlap = hitDist - dist
-                    if (overlap > 0f) {
-                        balloon.position = balloon.position + normal * (overlap + 0.01f)
-                    }
-
-                    // Combine hand momentum + natural upward keepy-uppy bounce
-                    val approachSpeed = max(0f, hand.velocity.dot(normal))
-                    val rawHandSpeed = hand.speed
-                    val isHard = rawHandSpeed > 1.65f || approachSpeed > 1.4f
-
-                    val upwardBoost = (1.85f + max(0f, hand.velocity.y) * 0.92f + rawHandSpeed * 0.42f)
-                        .coerceIn(1.85f, 4.35f)
-                    val lateralFromHand = Vec3(
-                        hand.velocity.x * 0.78f + normal.x * (0.65f + approachSpeed * 0.35f),
-                        0f,
-                        hand.velocity.z * 0.78f + normal.z * (0.65f + approachSpeed * 0.35f)
-                    ).clampedMagnitude(2.45f)
-
-                    balloon.velocity = Vec3(
-                        lateralFromHand.x,
-                        upwardBoost,
-                        lateralFromHand.z
-                    ).clampedMagnitude(MAX_SPEED)
-
-                    balloon.squashVelocity = if (isHard) -7.8f else -4.6f
-                    balloon.yawSpeed += (normal.x * hand.velocity.z - normal.z * hand.velocity.x) * 4.5f
-                    balloon.hitCooldown = 0.14f
-
-                    incrementKeepUp()
-                    events.add(
-                        GameEvent.BalloonSwatted(
-                            balloonId = balloon.id,
-                            position = balloon.position,
-                            hardHit = isHard,
-                            pitchScale = (0.90f + min(0.32f, rawHandSpeed * 0.12f))
-                        )
-                    )
-                    continue
+            for (pt in hand.colliderPoints) {
+                val localDelta = invOrient.rotate(pt - balloon.position)
+                val nx = localDelta.x / rx
+                val ny = localDelta.y / ry
+                val nz = localDelta.z / rx
+                val normSq = nx * nx + ny * ny + nz * nz
+                if (normSq < bestNormDistSq) {
+                    bestNormDistSq = normSq
+                    bestLocalPoint = localDelta
+                    bestWorldPoint = pt
                 }
             }
 
-            // --- B. Hand Wafting / Updraft Fanning Under the Balloon ---
-            val toBalloon = balloon.position - hand.palmPosition
-            val dy = toBalloon.y
-            val horizDist = toBalloon.horizontalLength()
+            if (bestLocalPoint != null && bestWorldPoint != null) {
+                balloon.waitingForFirstTouch = false
 
-            if (dy in WAFT_MIN_VERTICAL_GAP..WAFT_MAX_VERTICAL_GAP &&
-                horizDist <= WAFT_HORIZONTAL_RADIUS &&
-                hand.speed >= WAFT_MIN_HAND_SPEED
-            ) {
-                // Updraft works both when scooping upward (vy > 0) AND fanning horizontally beneath it!
-                val upwardMotion = max(0f, hand.velocity.y)
-                val horizontalFan = hand.velocity.horizontalLength()
-                // Palm alignment bonus when palm faces generally upward toward the balloon
-                val palmUpAlignment = max(0.35f, hand.palmNormal.dot(Vec3.UP) * 0.65f + 0.35f)
-                val airPower = (upwardMotion * 1.35f + horizontalFan * 0.68f) * palmUpAlignment
+                // True outward ellipsoid normal pointing from hand contact point into balloon center
+                val localNormal = Vec3(
+                    -bestLocalPoint.x / (rx * rx),
+                    -bestLocalPoint.y / (ry * ry),
+                    -bestLocalPoint.z / (rx * rx)
+                ).let { if (it.lengthSq() > 1e-6f) it.normalized() else Vec3.UP }
+                val worldNormal = balloon.orientation.rotate(localNormal).normalized()
 
-                if (airPower > 0.32f) {
+                // Positional separation along exact 3D contact normal so hand never clips through
+                val normDist = sqrt(bestNormDistSq).coerceAtLeast(0.01f)
+                val radialAlongNormal = (bestLocalPoint.length() / normDist).coerceAtLeast(balloon.radius)
+                val penetration = ((1f - normDist) * radialAlongNormal).coerceAtLeast(0.005f)
+                balloon.position = balloon.position + worldNormal * (penetration + 0.006f)
+
+                // Relative velocity of balloon vs. moving hand
+                val vRel = balloon.velocity - hand.velocity
+                val vn = vRel.dot(worldNormal) // negative when approaching from ANY 3D direction!
+
+                if (vn < 0f) {
+                    // Authentic 3D elastic impulse along the exact surface normal (top spike goes down,
+                    // side slap goes sideways, bottom bap goes up, static hand bounces elastically!)
+                    val deltaVn = -(1f + HAND_RESTITUTION) * vn
+                    val normalImpulse = worldNormal * deltaVn
+
+                    // Tangential latex friction -> slices/curves & imparts real 3D spin!
+                    val vTan = vRel - worldNormal * vn
+                    val tanImpulse = vTan * (-HAND_SURFACE_FRICTION)
+
+                    val totalDeltaV = normalImpulse + tanImpulse
+                    balloon.velocity = (balloon.velocity + totalDeltaV).clampedMagnitude(MAX_SPEED)
+
+                    // Lever arm from balloon center to contact point on surface
+                    val contactOffset = -worldNormal * (balloon.radius * balloon.scale)
+                    val spinImpulse = contactOffset.cross(tanImpulse) * SPIN_COUPLING
+                    balloon.angularVelocity = (balloon.angularVelocity + spinImpulse)
+                        .clampedMagnitude(MAX_ANGULAR_SPEED)
+
+                    val impactSpeed = abs(vn) + vTan.length() * 0.35f
+                    if (balloon.hitCooldown <= 0f && impactSpeed > 0.14f) {
+                        val isHard = impactSpeed > 1.75f
+                        balloon.squashAxisLocal = localNormal
+                        balloon.squashVelocity = -(impactSpeed * 2.9f).coerceIn(2.2f, 8.2f)
+                        balloon.hitCooldown = 0.11f
+
+                        incrementKeepUp()
+                        events.add(
+                            GameEvent.BalloonSwatted(
+                                balloonId = balloon.id,
+                                position = balloon.position,
+                                hardHit = isHard,
+                                pitchScale = (0.88f + min(0.36f, impactSpeed * 0.12f))
+                            )
+                        )
+                    }
+                } else if (hand.speed > 0.15f && hand.velocity.dot(worldNormal) > 0f) {
+                    // Gentle push when already moving together
+                    val pushSpeed = hand.velocity.dot(worldNormal)
+                    balloon.velocity = (balloon.velocity + worldNormal * (pushSpeed * 0.5f))
+                        .clampedMagnitude(MAX_SPEED)
+                }
+                continue
+            }
+
+            // --- B. All-Angle 3D Directional Air Wafting & Under-Balloon Updraft ---
+            if (hand.speed >= WAFT_MIN_HAND_SPEED) {
+                val toBalloon = balloon.position - hand.palmPosition
+                val dist = toBalloon.length()
+                val velDir = hand.velocity / hand.speed
+
+                // Flat open hand pushes significantly more air than slicing edge-on
+                val palmPushFlatness = 0.30f + 0.70f * abs(hand.palmNormal.dot(velDir))
+
+                var appliedAirAccel = Vec3.ZERO
+                var ringDir = velDir
+                var waftStrength = 0f
+
+                // 1) General 3D directional gust cone (blows balloon up, sideways, diagonally, or down!)
+                if (dist in WAFT_MIN_DIST..WAFT_MAX_DIST) {
+                    val dirToBalloon = toBalloon / dist
+                    val coneAlign = dirToBalloon.dot(velDir)
+                    if (coneAlign >= WAFT_CONE_MIN_DOT) {
+                        val distFalloff = 1f - ((dist - WAFT_MIN_DIST) / (WAFT_MAX_DIST - WAFT_MIN_DIST))
+                        val coneFalloff = (coneAlign - WAFT_CONE_MIN_DOT) / (1f - WAFT_CONE_MIN_DOT)
+                        val strength = (hand.speed * palmPushFlatness * distFalloff * (0.45f + 0.55f * coneFalloff))
+                            .coerceIn(0f, 2.2f)
+                        appliedAirAccel = appliedAirAccel + velDir * (strength * 5.6f)
+                        ringDir = velDir
+                        waftStrength = max(waftStrength, strength)
+                    }
+                }
+
+                // 2) Classic under-balloon fanning updraft (even rapid side-to-side waving beneath it lifts!)
+                val dy = toBalloon.y
+                val horizDist = toBalloon.horizontalLength()
+                if (dy in UNDER_WAFT_MIN_GAP..UNDER_WAFT_MAX_GAP && horizDist <= UNDER_WAFT_HORIZ_RADIUS) {
+                    val upwardMotion = max(0f, hand.velocity.y)
+                    val horizFan = hand.velocity.horizontalLength()
+                    val palmUpBonus = max(0.35f, hand.palmNormal.dot(Vec3.UP) * 0.65f + 0.35f)
+                    val underPower = (upwardMotion * 1.15f + horizFan * 0.72f) * palmUpBonus
+                    if (underPower > 0.32f) {
+                        val heightFalloff = 1f - ((dy - UNDER_WAFT_MIN_GAP) / (UNDER_WAFT_MAX_GAP - UNDER_WAFT_MIN_GAP))
+                        val radialFalloff = 1f - (horizDist / UNDER_WAFT_HORIZ_RADIUS)
+                        val falloff = (heightFalloff * radialFalloff).coerceIn(0.08f, 1f)
+                        val liftAccel = (4.8f * underPower * falloff).coerceIn(0f, 8.5f)
+                        appliedAirAccel = appliedAirAccel + Vec3(
+                            hand.velocity.x * 0.45f * falloff * 3.0f,
+                            liftAccel,
+                            hand.velocity.z * 0.45f * falloff * 3.0f
+                        )
+                        if (appliedAirAccel.lengthSq() > 1e-4f) {
+                            ringDir = appliedAirAccel.normalized()
+                        }
+                        waftStrength = max(waftStrength, underPower * falloff)
+                    }
+                }
+
+                if (waftStrength > 0.20f) {
                     balloon.waitingForFirstTouch = false
-                    val heightFalloff = 1f - ((dy - WAFT_MIN_VERTICAL_GAP) / (WAFT_MAX_VERTICAL_GAP - WAFT_MIN_VERTICAL_GAP))
-                    val radialFalloff = 1f - (horizDist / WAFT_HORIZONTAL_RADIUS)
-                    val falloff = (heightFalloff * radialFalloff).coerceIn(0.08f, 1f)
+                    balloon.velocity = (balloon.velocity + appliedAirAccel * dt).clampedMagnitude(MAX_SPEED)
 
-                    // Smooth aerodynamic cushion lifting the balloon upward + gently steering with airflow
-                    val liftAccelY = (5.4f * airPower * falloff).coerceIn(0f, 9.5f)
-                    val driftX = hand.velocity.x * 0.55f * falloff
-                    val driftZ = hand.velocity.z * 0.55f * falloff
-
-                    balloon.velocity = Vec3(
-                        balloon.velocity.x + driftX * dt * 4.2f,
-                        min(balloon.velocity.y + liftAccelY * dt, 2.55f),
-                        balloon.velocity.z + driftZ * dt * 4.2f
-                    ).clampedMagnitude(MAX_SPEED)
-
-                    // Subtle joyful swell / flutter in the updraft
-                    balloon.squashVelocity += 1.4f * falloff * dt * 12f
-                    balloon.yawSpeed += (hand.velocity.x - hand.velocity.z) * 0.8f * dt
+                    // Gentle aerodynamic swirl torque & elastic air-cushion pulse
+                    val gustTorque = toBalloon.normalized().cross(appliedAirAccel) * 0.45f
+                    balloon.angularVelocity = (balloon.angularVelocity + gustTorque * dt)
+                        .clampedMagnitude(MAX_ANGULAR_SPEED)
+                    balloon.squashAxisLocal = invOrient.rotate(ringDir).normalized().let {
+                        if (it.lengthSq() > 1e-4f) it else Vec3.UP
+                    }
+                    balloon.squashVelocity += (1.3f * waftStrength * dt * 10f).coerceAtMost(2.5f)
 
                     if (balloon.waftCooldown <= 0f) {
                         balloon.waftCooldown = 0.28f
-                        val ringStart = hand.palmPosition + Vec3(0f, 0.08f, 0f)
+                        val ringStart = hand.palmPosition + ringDir * 0.08f
                         waftEffects.add(
                             WaftEffect(
                                 id = nextId++,
                                 position = ringStart,
-                                velocity = Vec3(hand.velocity.x * 0.25f, 1.05f + upwardMotion * 0.35f, hand.velocity.z * 0.25f),
+                                velocity = ringDir * (1.05f + min(1.0f, hand.speed * 0.35f)),
+                                direction = ringDir,
                                 scale = 0.55f
                             )
                         )
@@ -513,7 +615,7 @@ class BalloonPhysicsEngine(
                                 balloonId = balloon.id,
                                 position = balloon.position,
                                 waftOrigin = ringStart,
-                                strength = (airPower * falloff).coerceIn(0.2f, 1f)
+                                strength = waftStrength.coerceIn(0.2f, 1f)
                             )
                         )
                     }
@@ -522,40 +624,60 @@ class BalloonPhysicsEngine(
         }
     }
 
+    private fun applySurfaceBounce(
+        balloon: Balloon,
+        surfaceNormal: Vec3,
+        events: MutableList<GameEvent>
+    ) {
+        val vn = balloon.velocity.dot(surfaceNormal)
+        if (vn >= -0.04f) return
+
+        val vTan = balloon.velocity - surfaceNormal * vn
+        val normalDelta = surfaceNormal * (-(1f + SURFACE_RESTITUTION) * vn)
+        val tanDelta = vTan * (-SURFACE_FRICTION)
+
+        balloon.velocity = (balloon.velocity + normalDelta + tanDelta).clampedMagnitude(MAX_SPEED)
+
+        val contactOffset = -surfaceNormal * (balloon.radius * balloon.scale)
+        balloon.angularVelocity = (balloon.angularVelocity + contactOffset.cross(tanDelta) * 16f)
+            .clampedMagnitude(MAX_ANGULAR_SPEED)
+
+        val localNormal = balloon.orientation.conjugate().rotate(surfaceNormal).normalized()
+        balloon.squashAxisLocal = if (localNormal.lengthSq() > 1e-4f) localNormal else Vec3.UP
+        balloon.squashVelocity = -(abs(vn) * 2.4f).coerceIn(1.5f, 5.5f)
+
+        events.add(GameEvent.BalloonBouncedSurface(balloon.id, balloon.position))
+    }
+
     private fun resolveRoomPlaneCollisions(balloon: Balloon, events: MutableList<GameEvent>) {
+        val r = balloon.radius * balloon.scale
+        val ry = currentVerticalExtent(balloon)
         for (plane in roomPlanes) {
             when (plane.kind) {
                 RoomPlaneKind.WALL -> {
                     val rel = balloon.position - plane.center
                     val signedDist = rel.dot(plane.normal)
-                    if (signedDist in 0f..balloon.radius) {
+                    if (signedDist in 0f..r) {
                         val tangent = rel - plane.normal * signedDist
-                        if (abs(tangent.x) <= plane.halfWidth + balloon.radius &&
-                            abs(tangent.y) <= plane.halfDepth + balloon.radius &&
-                            abs(tangent.z) <= plane.halfWidth + balloon.radius
+                        if (abs(tangent.x) <= plane.halfWidth + r &&
+                            abs(tangent.y) <= plane.halfDepth + r &&
+                            abs(tangent.z) <= plane.halfWidth + r
                         ) {
-                            balloon.position = balloon.position + plane.normal * (balloon.radius - signedDist)
-                            val vn = balloon.velocity.dot(plane.normal)
-                            if (vn < -0.08f) {
-                                balloon.velocity = balloon.velocity - plane.normal * (vn * 1.55f)
-                                balloon.squashVelocity = -2.2f
-                                events.add(GameEvent.BalloonBouncedSurface(balloon.id, balloon.position))
-                            }
+                            balloon.position = balloon.position + plane.normal * (r - signedDist)
+                            applySurfaceBounce(balloon, plane.normal, events)
                         }
                     }
                 }
 
                 RoomPlaneKind.TABLE -> {
-                    // Playful soft bounce off real tables so furniture feels solid without unfairly dropping!
+                    // Authentic elastic bounce off real tables (e.g., dribbling a balloon downward onto a table!)
                     val dx = abs(balloon.position.x - plane.center.x)
                     val dz = abs(balloon.position.z - plane.center.z)
                     if (dx <= plane.halfWidth && dz <= plane.halfDepth) {
-                        val topY = plane.center.y + balloon.radius
-                        if (balloon.position.y <= topY && balloon.position.y >= plane.center.y - 0.12f && balloon.velocity.y < 0f) {
+                        val topY = plane.center.y + ry
+                        if (balloon.position.y <= topY && balloon.position.y >= plane.center.y - 0.14f && balloon.velocity.y < 0f) {
                             balloon.position = balloon.position.copy(y = topY)
-                            balloon.velocity = balloon.velocity.copy(y = max(0.55f, -balloon.velocity.y * 0.62f))
-                            balloon.squashVelocity = -2.8f
-                            events.add(GameEvent.BalloonBouncedSurface(balloon.id, balloon.position))
+                            applySurfaceBounce(balloon, Vec3.UP, events)
                         }
                     }
                 }
@@ -572,7 +694,7 @@ class BalloonPhysicsEngine(
                 val a = active[i]
                 val b = active[j]
                 val delta = b.position - a.position
-                val minDist = a.radius + b.radius
+                val minDist = (a.radius * a.scale) + (b.radius * b.scale)
                 val distSq = delta.lengthSq()
                 if (distSq in 1e-6f..(minDist * minDist)) {
                     val dist = sqrt(distSq)
@@ -581,13 +703,24 @@ class BalloonPhysicsEngine(
                     a.position = a.position - n * push
                     b.position = b.position + n * push
 
-                    val relVel = (b.velocity - a.velocity).dot(n)
-                    if (relVel < 0f) {
-                        val impulse = n * (-relVel * 0.72f)
-                        a.velocity = a.velocity - impulse
-                        b.velocity = b.velocity + impulse
-                        a.squashVelocity = -2.2f
-                        b.squashVelocity = -2.2f
+                    val relVel = b.velocity - a.velocity
+                    val vn = relVel.dot(n)
+                    if (vn < 0f) {
+                        val impulse = n * (-vn * 0.82f)
+                        a.velocity = (a.velocity - impulse).clampedMagnitude(MAX_SPEED)
+                        b.velocity = (b.velocity + impulse).clampedMagnitude(MAX_SPEED)
+
+                        val vTan = relVel - n * vn
+                        val tanImp = vTan * 0.15f
+                        a.angularVelocity = (a.angularVelocity + (n * a.radius).cross(tanImp) * 14f)
+                            .clampedMagnitude(MAX_ANGULAR_SPEED)
+                        b.angularVelocity = (b.angularVelocity + (-n * b.radius).cross(-tanImp) * 14f)
+                            .clampedMagnitude(MAX_ANGULAR_SPEED)
+
+                        a.squashAxisLocal = a.orientation.conjugate().rotate(-n).normalized()
+                        b.squashAxisLocal = b.orientation.conjugate().rotate(n).normalized()
+                        a.squashVelocity = -2.4f
+                        b.squashVelocity = -2.4f
                         a.waitingForFirstTouch = false
                         b.waitingForFirstTouch = false
                         events.add(GameEvent.BalloonBouncedSurface(a.id, (a.position + b.position) * 0.5f))
@@ -645,7 +778,6 @@ class BalloonPhysicsEngine(
             return
         }
 
-        // Wild corkscrew jet-thrust trajectory like an untied balloon zipping around the room!
         val angle = balloon.deflateElapsed * 15.5f + balloon.phaseSeed
         val thrustMag = 6.2f * (1f - u * 0.72f)
         val jetAccel = Vec3(
@@ -656,18 +788,14 @@ class BalloonPhysicsEngine(
 
         balloon.velocity = (balloon.velocity + jetAccel * dt).clampedMagnitude(3.6f) * exp(-1.6f * dt)
         balloon.position = balloon.position + balloon.velocity * dt
-        // Keep deflating balloon above floor so it zips visibly through the room
         if (balloon.position.y < floorY + 0.12f) {
             balloon.position = balloon.position.copy(y = floorY + 0.12f)
             balloon.velocity = balloon.velocity.copy(y = abs(balloon.velocity.y) + 0.6f)
         }
 
-        // Rapidly sputter-shrink with comedic jitter
         val jitter = 0.08f * sin(balloon.deflateElapsed * 55f)
         balloon.scale = (1f - 0.85f * u + jitter).coerceIn(0.12f, 1.05f)
-        balloon.yaw += dt * 16f
-        balloon.tiltX = sin(angle) * 0.95f
-        balloon.tiltZ = cos(angle) * 0.95f
+        balloon.orientation = (Quat.fromAxisAngle(balloon.deflateSpinAxis, 16f * dt) * balloon.orientation).normalized()
     }
 
     private fun spawnConfettiBurst(origin: Vec3, color: BalloonColor) {
@@ -712,7 +840,6 @@ class BalloonPhysicsEngine(
                 expired.add(shard)
                 continue
             }
-            // High flutter drag so latex scraps drift lazily downward
             val drag = shard.velocity * (-3.1f)
             val flutter = Vec3(
                 sin(simTime * 7f + shard.id) * 0.45f,
@@ -746,11 +873,6 @@ class BalloonPhysicsEngine(
         waftEffects.removeAll(expired)
     }
 
-    /**
-     * Evaluates all active balloons against XREAL AURA's ~70° optical FOV.
-     * Computes a head-relative directional 3D chevron cue for the most urgent off-screen
-     * balloon AND triggers periodic positional locator audio pings from off-screen balloons.
-     */
     private fun updateOffscreenFovCue(dt: Float, events: MutableList<GameEvent>) {
         val invHeadRot = headRotation.conjugate()
         var bestCue: FovCue? = null
@@ -763,7 +885,6 @@ class BalloonPhysicsEngine(
             val dist = worldDelta.length()
             if (dist < 0.05f) continue
 
-            // Transform into head-local space: -Z is forward, +X is right, +Y is up
             val local = invHeadRot.rotate(worldDelta)
             val forwardDist = -local.z
             val yaw = atan2(local.x, forwardDist)
@@ -782,7 +903,6 @@ class BalloonPhysicsEngine(
             val heightAboveFloor = balloon.position.y - balloon.radius - floorY
             val isUrgent = heightAboveFloor < URGENT_HEIGHT_ABOVE_FLOOR && !balloon.waitingForFirstTouch
 
-            // Periodic spatial audio locator ping from off-screen balloon
             val pingInterval = if (isUrgent) 0.58f else 1.35f
             balloon.offscreenPingTimer += dt
             if (balloon.offscreenPingTimer >= pingInterval) {
@@ -796,29 +916,24 @@ class BalloonPhysicsEngine(
                 )
             }
 
-            // Pick the most urgent off-screen balloon for the HUD directional chevron
             val urgencyScore = (if (isUrgent) 10f else 0f) - heightAboveFloor
             if (urgencyScore > bestUrgencyScore) {
                 bestUrgencyScore = urgencyScore
 
-                // Screen-plane direction vector pointing toward the off-screen balloon
                 var dirX = local.x
                 var dirY = local.y
                 if (forwardDist < 0f && abs(dirX) < 0.08f && abs(dirY) < 0.08f) {
-                    // Directly behind user: nudge right so chevron guides a clean turn
                     dirX = 1f
                 }
                 val dirMag = sqrt(dirX * dirX + dirY * dirY).coerceAtLeast(1e-4f)
                 val nx = dirX / dirMag
                 val ny = dirY / dirMag
 
-                // Place arrow cleanly on an elliptical inner-FOV edge comfortable for XREAL AURA
                 val cueLocalX = nx * sin(CUE_EDGE_YAW_RAD) * CUE_DISTANCE_METERS
                 val cueLocalY = ny * sin(CUE_EDGE_PITCH_RAD) * CUE_DISTANCE_METERS
                 val cueLocalZ = -CUE_DISTANCE_METERS
                 val cueWorldPos = headPosition + headRotation.rotate(Vec3(cueLocalX, cueLocalY, cueLocalZ))
 
-                // Chevron mesh points +X in its local XY plane -> rotate around local Z by atan2(ny, nx)
                 val rollAngle = atan2(ny, nx)
                 val cueWorldRot = (headRotation * Quat.fromAxisAngle(Vec3(0f, 0f, 1f), rollAngle)).normalized()
 
