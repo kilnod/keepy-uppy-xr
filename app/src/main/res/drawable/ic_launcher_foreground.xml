@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Glowing party balloon silhouette -->
+    <path
+        android:fillColor="#FF385C"
+        android:pathData="M54,22 C39,22 29,34 29,48 C29,63 42,74 54,77 C66,74 79,63 79,48 C79,34 69,22 54,22 Z" />
+    <!-- Glossy specular highlight -->
+    <path
+        android:fillColor="#88FFFFFF"
+        android:pathData="M41,34 C37,38 35,44 36,50 C37,52 40,51 40,48 C40,43 42,39 45,36 C47,34 43,32 41,34 Z" />
+    <!-- Tie-off knot -->
+    <path
+        android:fillColor="#FF385C"
+        android:pathData="M50,77 L58,77 L61,83 L47,83 Z" />
+    <!-- Wavy string -->
+    <path
+        android:strokeColor="#E0F7FA"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:pathData="M54,83 C50,88 58,92 53,98" />
+</vector>
